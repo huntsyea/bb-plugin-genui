@@ -29,6 +29,7 @@ import {
   type ThreadsResult,
 } from "../core/project";
 import { lastMessage, pendingAsk, workersByParent, type LastMessage } from "../core/thread-activity";
+import { branchPullRequest, gitFiles, gitPatches, gitStatus, type DiffTarget } from "./bb-plugins";
 import type { EnvironmentsSource } from "./environments";
 import { createSnapshots, fitChanges, PATCH_BYTES, SNAPSHOT_BYTES, snapshotKey, type SnapshotStorage } from "./snapshots";
 
@@ -72,7 +73,7 @@ export function projectReader(
 /** Most subthreads a Threads list reads. */
 export const MAX_SUBTHREADS = 200;
 
-/** Patches requested per diffPatch call while filling a snapshot. */
+/** Patches requested per call while filling a snapshot. */
 const PATCH_BATCH = 25;
 
 /** Most on-demand patches a snapshot asks BB for. */
@@ -110,7 +111,7 @@ export function outcomeFailure(answer: UnavailableOutcome): ProjectFailure {
   return failure("unavailable", answer.failure?.message ?? answer.message ?? "BB couldn't read the checkout");
 }
 
-/** A path for diffPatch: repository-relative, never absolute or climbing out. */
+/** A path to read a patch of: repository-relative, never absolute or climbing out. */
 export function isRepositoryPath(path: string): boolean {
   return path !== "" && path.length <= 1024 && !path.startsWith("/") && !path.split("/").includes("..") && !path.includes("\0");
 }
@@ -126,7 +127,7 @@ interface DiffFileEntry {
   readonly origin: "tracked" | "untracked";
 }
 
-/** BB's diffFiles entry as Changes shows it. */
+/** The Git plugin's changed file as Changes shows it. */
 export function changedFile(file: DiffFileEntry, inline: boolean): ChangedFile {
   return {
     path: file.path,
@@ -208,27 +209,22 @@ async function workspaceStatus(sdk: Sdk, environmentId: string) {
   const environment = await sdk.environments.get({ environmentId });
   if (!environment.isGitRepo) return failure("not-git", "This thread's environment isn't a git checkout");
   let base = environment.mergeBaseBranch ?? environment.defaultBranch;
-  let status = await sdk.environments.status({ environmentId, ...(base === null ? {} : { mergeBaseBranch: base }) });
+  let status = await gitStatus(sdk, environmentId, base);
   if (status.outcome !== "available") return outcomeFailure(status);
   if (base === null) {
     base = status.workspace.branch.defaultBranch;
-    status = await sdk.environments.status({ environmentId, mergeBaseBranch: base });
+    status = await gitStatus(sdk, environmentId, base);
     if (status.outcome !== "available") return outcomeFailure(status);
   }
   return { ok: true as const, base, workspace: status.workspace };
 }
 
-/** What BB says is checked out (environments.status `workspace.checkout`). */
+/** What BB says is checked out (the Git plugin's `workspace.checkout`). */
 type Checkout =
   | { readonly kind: "branch"; readonly branchName: string; readonly headSha: string | null }
   | { readonly kind: "detached"; readonly headSha: string | null }
   | { readonly kind: "unborn"; readonly branchName: string | null }
   | { readonly kind: "unknown"; readonly reason: string };
-
-type DiffQuery =
-  | { readonly target: "uncommitted" }
-  | { readonly target: "all"; readonly mergeBaseBranch: string }
-  | { readonly target: "commit"; readonly sha: string };
 
 /** What BB is asked for, and how the header names it. */
 export function diffQuery(
@@ -236,34 +232,23 @@ export function diffQuery(
   checkout: Checkout,
   base: string,
   commits: readonly { readonly sha: string; readonly subject: string }[],
-): { query: DiffQuery; scope: ChangesScope } | ProjectFailure {
+): { query: DiffTarget; scope: ChangesScope } | ProjectFailure {
   if (target.kind === "commit") {
     const commit = commits.find((candidate) => candidate.sha.startsWith(target.sha)) ?? null;
-    return { query: { target: "commit", sha: target.sha }, scope: { kind: "commit", sha: commit?.sha ?? target.sha, subject: commit?.subject ?? null } };
+    return { query: { type: "commit", sha: target.sha }, scope: { kind: "commit", sha: commit?.sha ?? target.sha, subject: commit?.subject ?? null } };
   }
   if (checkout.kind === "unknown") return failure("unavailable", `BB can't tell what is checked out: ${checkout.reason}`);
   const branch = checkout.kind === "detached" ? null : checkout.branchName;
   if (target.kind === "uncommitted" || checkout.kind === "unborn") {
-    return { query: { target: "uncommitted" }, scope: { kind: "uncommitted", branch, unborn: checkout.kind === "unborn" } };
+    return { query: { type: "uncommitted" }, scope: { kind: "uncommitted", branch, unborn: checkout.kind === "unborn" } };
   }
   const head = checkout.kind === "detached" && checkout.headSha !== null ? checkout.headSha.slice(0, 7) : null;
   // On the base branch itself the branch's work is its uncommitted work.
   const onBase = branch === base;
   return {
-    query: onBase ? { target: "uncommitted" } : { target: "all", mergeBaseBranch: base },
+    query: onBase ? { type: "uncommitted" } : { type: "all", mergeBaseBranch: base },
     scope: { kind: "branch", branch, head, base, onBase },
   };
-}
-
-function patchTarget(query: DiffQuery) {
-  switch (query.target) {
-    case "uncommitted":
-      return { type: "uncommitted" as const };
-    case "all":
-      return { type: "all" as const, mergeBaseBranch: query.mergeBaseBranch };
-    case "commit":
-      return { type: "commit" as const, sha: query.sha };
-  }
 }
 
 export function createProjectSource(bb: BbPluginApi, storage: SnapshotStorage = bb.storage.kv): ProjectSource {
@@ -283,7 +268,7 @@ export function createProjectSource(bb: BbPluginApi, storage: SnapshotStorage = 
   }
 
   /** On-demand patches for a snapshot, in file order, until they'd no longer fit. */
-  async function snapshotPatches(environmentId: string, query: DiffQuery, files: readonly ChangedFile[]): Promise<FilePatch[]> {
+  async function snapshotPatches(environmentId: string, query: DiffTarget, files: readonly ChangedFile[]): Promise<FilePatch[]> {
     const wanted = files
       .filter((file) => file.diff === "on-demand" && isRepositoryPath(file.path))
       .slice(0, MAX_SNAPSHOT_PATCH_FILES)
@@ -291,11 +276,7 @@ export function createProjectSource(bb: BbPluginApi, storage: SnapshotStorage = 
     const found: FilePatch[] = [];
     let bytes = 0;
     for (let start = 0; start < wanted.length && bytes < SNAPSHOT_BYTES; start += PATCH_BATCH) {
-      const answer = await sdk.environments.diffPatch({
-        environmentId,
-        paths: wanted.slice(start, start + PATCH_BATCH),
-        target: patchTarget(query),
-      });
+      const answer = await gitPatches(sdk, environmentId, query, wanted.slice(start, start + PATCH_BATCH));
       if (answer.outcome !== "available") break;
       for (const patch of answer.patches) {
         found.push(patch);
@@ -309,7 +290,7 @@ export function createProjectSource(bb: BbPluginApi, storage: SnapshotStorage = 
     const resolved = await resolveDiff(threadId, target);
     if (!resolved.ok) return resolved;
     const { environmentId, query, scope } = resolved;
-    const answer = await sdk.environments.diffFiles({ environmentId, ...query });
+    const answer = await gitFiles(sdk, environmentId, query);
     if (answer.outcome !== "available") return outcomeFailure(answer);
     const inline = new Set(answer.initialPatches.map((patch) => patch.path));
     const all = answer.files.map((file) => changedFile(file, inline.has(file.path)));
@@ -512,11 +493,7 @@ export function createProjectSource(bb: BbPluginApi, storage: SnapshotStorage = 
       try {
         const resolved = await resolveDiff(threadId, target);
         if (!resolved.ok) return resolved;
-        const answer = await sdk.environments.diffPatch({
-          environmentId: resolved.environmentId,
-          paths: [...paths],
-          target: patchTarget(resolved.query),
-        });
+        const answer = await gitPatches(sdk, resolved.environmentId, resolved.query, paths);
         if (answer.outcome !== "available") return outcomeFailure(answer);
         return { ok: true, patches: answer.patches };
       } catch (cause) {
@@ -547,7 +524,7 @@ export function createProjectSource(bb: BbPluginApi, storage: SnapshotStorage = 
         const environment = await threadEnvironment(sdk, threadId);
         if (!environment.ok) return environment;
         const [answer, env] = await Promise.all([
-          sdk.environments.pullRequest({ environmentId: environment.environmentId }),
+          branchPullRequest(sdk, environment.environmentId),
           sdk.environments.get({ environmentId: environment.environmentId }),
         ]);
         if (answer.outcome === "unavailable") return failure("unavailable", answer.message);

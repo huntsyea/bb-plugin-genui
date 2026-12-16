@@ -130,8 +130,6 @@ const summary = {
   steps: results.length,
   mounts: await page.evaluate(() => ({
     slot: document.querySelectorAll('[data-genui-renderer="slot"]').length,
-    overlay: document.querySelectorAll('[data-genui-renderer="overlay"]').length,
-    hidden: document.querySelectorAll("[data-genui-hidden]").length,
   })),
   stepsWithDrift: results.filter((result) => result.drift > 2).length,
   totalDriftPx: results.reduce((sum, result) => sum + result.drift, 0),

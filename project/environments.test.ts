@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { EnvironmentDetail } from "../core/environments";
+import { fakeCallRpc } from "./bb-plugins.testing";
 import {
   checkoutFailure,
   checkoutStatus,
@@ -59,12 +60,15 @@ function thread(id: string, environmentId: string | null, overrides: Partial<Thr
   };
 }
 
-/** environments.status for a clean branch 2 ahead and 1 behind its base, with uncommitted work. */
+/** The Git plugin also lists the branch's commits, which Environments doesn't read. */
+const MERGE_BASE = { aheadCount: 2, behindCount: 1, commits: [] };
+
+/** The Git plugin's status for a clean branch 2 ahead and 1 behind its base, with uncommitted work. */
 function workspace(branch: string, overrides: Partial<WorkspaceEntry> = {}): WorkspaceEntry {
   return {
     branch: { defaultBranch: "main" },
     checkout: { kind: "branch", branchName: branch, headSha: "82af8f087df1cb963097461359446d9a69b36dc9" },
-    mergeBase: { aheadCount: 2, behindCount: 1 },
+    mergeBase: MERGE_BASE,
     workingTree: { files: [{}, {}], insertions: 12, deletions: 3, lineStatsComplete: true },
     ...overrides,
   };
@@ -134,18 +138,22 @@ function fakeBb(options: { status?: (environmentId: string, base: string | undef
         if (found === undefined) throw new Error("404");
         return found;
       },
-      status: async (args: { environmentId: string; mergeBaseBranch?: string }) => {
-        calls.push({ method: "environments.status", args });
+    },
+    plugins: fakeCallRpc({
+      workspaceStatus: (input) => {
+        const args = input as { environmentId: string; mergeBaseBranch?: string };
+        calls.push({ method: "workspaceStatus", args });
         const custom = options.status?.(args.environmentId, args.mergeBaseBranch);
         if (custom !== undefined) return custom;
         const branch = environments[args.environmentId]?.branchName ?? "main";
         return { outcome: "available", workspace: workspace(branch) };
       },
-      pullRequest: async (args: { environmentId: string }) => {
-        calls.push({ method: "environments.pullRequest", args });
-        return { outcome: "available", pullRequest: PULL_REQUEST };
+      pullRequests: (args) => {
+        calls.push({ method: "pullRequests", args });
+        const { keys } = args as { keys: string[] };
+        return Object.fromEntries(keys.map((key) => [key, { outcome: "available", pullRequest: PULL_REQUEST }]));
       },
-    },
+    }),
   };
   return { source: createEnvironmentsSource(sdk as unknown as BbPluginApi["sdk"]), calls };
 }
@@ -156,12 +164,30 @@ describe("environments: the list", () => {
     const answer = await source.environments("thr_mine00", false);
     if (!answer.ok) throw new Error(answer.message);
     expect(calls.filter((call) => call.method.endsWith(".list"))).toEqual([
-      { method: "environments.list", args: { projectId: "proj_a" } },
+      { method: "environments.list", args: { projectId: "proj_a", limit: 200, offset: 0 } },
       { method: "threads.list", args: { projectId: "proj_a", limit: 1001 } },
     ]);
     expect(answer.environments.map((entry) => entry.id)).toEqual(["env_main", "env_wt01", "env_gone", "env_wt02"]);
     expect(answer.environments.every((entry) => entry.detail === null)).toBe(true);
     expect(answer.threadsTruncated).toBe(false);
+  });
+
+  it("reads every page of a long environment list", async () => {
+    const all = Array.from({ length: 450 }, (_, index) => environment(`env_${index}`));
+    const offsets: number[] = [];
+    const sdk = {
+      threads: { get: async () => thread("thr_mine00", "env_0"), list: async () => [] },
+      environments: {
+        list: async ({ limit, offset }: { limit: number; offset: number }) => {
+          offsets.push(offset);
+          return all.slice(offset, offset + limit);
+        },
+      },
+    };
+    const answer = await createEnvironmentsSource(sdk as unknown as BbPluginApi["sdk"]).environments("thr_mine00", false);
+    if (!answer.ok) throw new Error(answer.message);
+    expect(offsets).toEqual([0, 200, 400]);
+    expect(answer.environments).toHaveLength(450);
   });
 
   it("puts the running thread first, archived ones last, and counts them", async () => {
@@ -228,7 +254,7 @@ describe("environments: one environment's detail", () => {
     expect(await source.environment("thr_mine00", "env_nope")).toMatchObject({ ok: false, reason: "not-found" });
     expect(await source.environment("thr_mine00", "x")).toMatchObject({ ok: false, reason: "invalid" });
     expect(await source.environment("thr_nobody", "env_wt01")).toMatchObject({ ok: false, reason: "not-found" });
-    expect(calls.some((call) => call.method === "environments.status")).toBe(false);
+    expect(calls.some((call) => call.method === "workspaceStatus")).toBe(false);
   });
 
   it("reads a worktree's status against its base and its pull request", async () => {
@@ -247,7 +273,7 @@ describe("environments: one environment's detail", () => {
       uncommitted: { files: 2, additions: 12, deletions: 3, complete: true },
     });
     expect(detail.pull).toMatchObject({ ok: true, pullRequest: { number: 424, state: "draft", checks: { state: "failing", failed: 1, passed: 3 } } });
-    expect(calls.find((call) => call.method === "environments.status")?.args).toEqual({ environmentId: "env_wt01", mergeBaseBranch: "main" });
+    expect(calls.find((call) => call.method === "workspaceStatus")?.args).toEqual({ environmentId: "env_wt01", mergeBaseBranch: "main" });
   });
 
   it("doesn't look for a pull request on the default branch", async () => {
@@ -255,7 +281,7 @@ describe("environments: one environment's detail", () => {
     const detail = (await source.environment("thr_mine00", "env_main")) as EnvironmentDetail;
     expect(detail.checkout).toMatchObject({ ok: true, onBase: true, ahead: null, behind: null });
     expect(detail.pull).toBeNull();
-    expect(calls.some((call) => call.method === "environments.pullRequest")).toBe(false);
+    expect(calls.some((call) => call.method === "pullRequests")).toBe(false);
   });
 
   it("says a missing workspace folder honestly", async () => {
@@ -274,7 +300,7 @@ describe("environments: one environment's detail", () => {
     const { source, calls } = fakeBb();
     const detail = (await source.environment("thr_mine00", "env_gone")) as EnvironmentDetail;
     expect(detail.checkout).toMatchObject({ ok: false, reason: "gone" });
-    expect(calls.some((call) => call.method === "environments.status")).toBe(false);
+    expect(calls.some((call) => call.method === "workspaceStatus")).toBe(false);
   });
 
   it("asks again with the default branch when BB has none recorded", async () => {
@@ -293,12 +319,14 @@ function fakeBbWithoutBase() {
     threads: { get: async () => thread("thr_mine00", "env_main") },
     environments: {
       get: async () => environment("env_wt01", { defaultBranch: null }),
-      status: async (args: unknown) => {
-        calls.push({ method: "environments.status", args });
+    },
+    plugins: fakeCallRpc({
+      workspaceStatus: (args) => {
+        calls.push({ method: "workspaceStatus", args });
         return { outcome: "available", workspace: workspace("wt/env_wt01") };
       },
-      pullRequest: async () => ({ outcome: "absent" }),
-    },
+      pullRequests: () => ({ env_wt01: { outcome: "absent" } }),
+    }),
   };
   return { source: createEnvironmentsSource(sdk as unknown as BbPluginApi["sdk"]), calls };
 }

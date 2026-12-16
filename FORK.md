@@ -10,7 +10,8 @@ Local fork of [ComicBit/bb-plugin-genui](https://github.com/ComicBit/bb-plugin-g
 
 - **Lean skill:** ordinary chats get only the bundled `genui` skill (`skills/genui/`), with no instructions or tools loaded up front. `bb genui ask` threads still get the full instructions.
 - **CLI instead of tools:** `check_ui` and `ui_examples` are now `bb genui check` and `bb genui examples`.
+- **Plugin SDK 0.6.255 (BBP-94):** Git status, changed files, patches and pull requests come from BB's `bb--git` and `bb--github-pr-status` plugins (`project/bb-plugins.ts`) instead of the retired `bb.sdk.environments` calls. Needs BB 0.51, so the DOM overlay for BB without the code-fence slot (`ui/FenceOverlay.tsx`) is gone. If upstream changes those files, keep ours.
 
-## SDK pin
+## Updating the SDK
 
-Pinned to `0.6.54`. Moving to `0.6.255` is a migration, not a repin: the type check fails because `environments.status`, `pullRequest`, `diffPatch` and `diffFiles` (`project/source.ts`, `project/environments.ts`) and `experimental_threadHeaderAction` (`app.tsx`) are gone from the typings. BB's replacements are the `bb--git` and `bb--github-pr-status` plugin RPCs and `experimental_threadAction` with `placement: "header"`. The tests alone don't catch this. Run `npm install` after `bb plugin types`, or the type check still reads the old SDK.
+Run `bb plugin types`, then `npm install`, then `npm run typecheck`. Without the install the type check reads the old SDK, and the tests pass either way.

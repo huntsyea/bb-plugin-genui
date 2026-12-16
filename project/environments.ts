@@ -20,6 +20,7 @@ import {
   type EnvironmentThread,
 } from "../core/environments";
 import { RUNNING, THREAD_ID, type EnvironmentsResult, type ProjectFailure, type ThreadDisplayStatus } from "../core/project";
+import { branchPullRequest, gitStatus } from "./bb-plugins";
 import { pullRequestInfo } from "./source";
 
 type Sdk = BbPluginApi["sdk"];
@@ -65,7 +66,7 @@ export interface ThreadEntry {
   readonly updatedAt: number;
 }
 
-/** The fields of environments.status's available workspace Environments reads. */
+/** The fields of the Git plugin's available status Environments reads. */
 export interface WorkspaceEntry {
   readonly branch: { readonly defaultBranch: string };
   readonly checkout:
@@ -82,13 +83,16 @@ export interface WorkspaceEntry {
   };
 }
 
-/** environments.status when it couldn't read the checkout. */
+/** The Git plugin's status when it couldn't read the checkout. */
 export type UnreadStatus =
   | { readonly outcome: "not_applicable"; readonly message: string }
   | { readonly outcome: "unavailable"; readonly failure: { readonly code: string; readonly message: string; readonly workspacePath: string } };
 
 /** Most threads of the project read for the list. */
 export const MAX_PROJECT_THREADS = 1000;
+
+/** Environments read per page of BB's list. */
+const ENVIRONMENT_PAGE = 200;
 
 /** Most environments of live threads that BB no longer lists (destroyed) looked up one by one. */
 const MAX_MISSING_ENVIRONMENTS = 20;
@@ -245,7 +249,7 @@ export function checkoutFailure(answer: UnreadStatus): CheckoutFailure {
   }
 }
 
-/** environments.status as Environments shows it, measured against `base`. */
+/** The Git plugin's status as Environments shows it, measured against `base`. */
 export function checkoutStatus(workspace: WorkspaceEntry, base: string): CheckoutStatus {
   const checkout = workspace.checkout;
   const branch = checkout.kind === "branch" ? checkout.branchName : checkout.kind === "unborn" ? checkout.branchName : null;
@@ -281,6 +285,16 @@ export async function mapLimit<T, R>(items: readonly T[], limit: number, work: (
   return results;
 }
 
+/** Every environment BB lists for the project, read a page at a time. */
+async function listEnvironments(sdk: Sdk, projectId: string) {
+  const listed = [];
+  for (;;) {
+    const page = await sdk.environments.list({ projectId, limit: ENVIRONMENT_PAGE, offset: listed.length });
+    listed.push(...page);
+    if (page.length < ENVIRONMENT_PAGE) return listed;
+  }
+}
+
 export function createEnvironmentsSource(sdk: Sdk): EnvironmentsSource {
   const projects = new Map<string, { at: number; projectId: string; environmentId: string | null }>();
 
@@ -308,11 +322,11 @@ export function createEnvironmentsSource(sdk: Sdk): EnvironmentsSource {
     if (!environment.isGitRepo) return { checkout: unread("not-git", "Not a git checkout"), pull: null };
     const environmentId = environment.id;
     let base = environment.mergeBaseBranch ?? environment.defaultBranch;
-    let status = await sdk.environments.status({ environmentId, ...(base === null ? {} : { mergeBaseBranch: base }) });
+    let status = await gitStatus(sdk, environmentId, base);
     if (status.outcome !== "available") return { checkout: checkoutFailure(status), pull: null };
     if (base === null) {
       base = status.workspace.branch.defaultBranch;
-      status = await sdk.environments.status({ environmentId, mergeBaseBranch: base });
+      status = await gitStatus(sdk, environmentId, base);
       if (status.outcome !== "available") return { checkout: checkoutFailure(status), pull: null };
     }
     const checkout = checkoutStatus(status.workspace, base);
@@ -323,7 +337,7 @@ export function createEnvironmentsSource(sdk: Sdk): EnvironmentsSource {
 
   async function readPull(environmentId: string): Promise<EnvironmentPull> {
     try {
-      const answer = await sdk.environments.pullRequest({ environmentId });
+      const answer = await branchPullRequest(sdk, environmentId);
       if (answer.outcome === "unavailable") return { ok: false, message: answer.message };
       return { ok: true, pullRequest: answer.outcome === "available" ? pullRequestInfo(answer.pullRequest) : null };
     } catch (cause) {
@@ -352,7 +366,7 @@ export function createEnvironmentsSource(sdk: Sdk): EnvironmentsSource {
         if (!own.ok) return own;
         const { projectId } = own;
         const [listed, threads] = await Promise.all([
-          sdk.environments.list({ projectId }),
+          listEnvironments(sdk, projectId),
           sdk.threads.list({ projectId, limit: MAX_PROJECT_THREADS + 1 }),
         ]);
         const environments = new Map<string, EnvironmentEntry>(

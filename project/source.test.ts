@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { ChangesView } from "../core/project";
 import { fitChanges, snapshotKey } from "./snapshots";
+import { fakeCallRpc } from "./bb-plugins.testing";
 import { createProjectSource, diffQuery, outcomeFailure } from "./source";
 
 type Fake = Record<string, Record<string, (args: never) => unknown>>;
@@ -82,19 +83,22 @@ function fakeBb(overrides: Fake = {}) {
     providers: { list: async () => [{ id: "claude-code", displayName: "Claude Code", logoUrl: null }] },
     environments: {
       get: async () => ({ isGitRepo: true, mergeBaseBranch: null, defaultBranch: "main", branchName: "feat" }),
-      status: async (args: unknown) => {
-        calls.push({ method: "status", args });
+    },
+    plugins: fakeCallRpc({
+      workspaceStatus: (args) => {
+        calls.push({ method: "workspaceStatus", args });
         return {
           outcome: "available",
           workspace: {
             branch: { currentBranch: "feat", defaultBranch: "main" },
             checkout: { kind: "branch", branchName: "feat", headSha: "f".repeat(40) },
             mergeBase: { aheadCount: 1, behindCount: 2, commits: [{ sha: "abc1234def", shortSha: "abc1234", subject: "Fix", authorName: "Ana", authoredAt: 5 }] },
+            workingTree: { files: [], insertions: 0, deletions: 0, lineStatsComplete: true },
           },
         };
       },
-      diffFiles: async (args: unknown) => {
-        calls.push({ method: "diffFiles", args });
+      files: (args) => {
+        calls.push({ method: "files", args });
         // Each read sees a newer state, so a kept snapshot is told apart from a fresh read.
         now += 1;
         return {
@@ -106,12 +110,18 @@ function fakeBb(overrides: Fake = {}) {
           shortstat: "",
         };
       },
-      diffPatch: async (args: { paths: string[] }) => {
-        calls.push({ method: "diffPatch", args });
-        return { outcome: "available", patches: args.paths.map((path) => ({ path, patch: `@@ ${path}`, truncated: false })) };
+      patches: (args) => {
+        calls.push({ method: "patches", args });
+        const { keys } = args as { keys: string[] };
+        return Object.fromEntries(
+          keys.map((key) => {
+            const path = (JSON.parse(key) as string[])[3];
+            return [key, { outcome: "available", patch: { path, patch: `@@ ${path}`, truncated: false } }];
+          }),
+        );
       },
-      pullRequest: async () => ({ outcome: "absent" }),
-    },
+      pullRequests: () => ({ env_a: { outcome: "absent" } }),
+    }),
     ...overrides,
   };
   const storage = {
@@ -141,7 +151,7 @@ describe("Changes", () => {
   it("compares the branch with the default branch, all changes included", async () => {
     const { source, calls } = fakeBb();
     const view = await source.changes("thr_mine00", { kind: "branch" }, null, null);
-    expect(calls.find((call) => call.method === "diffFiles")?.args).toMatchObject({ target: "all", mergeBaseBranch: "main" });
+    expect(calls.find((call) => call.method === "files")?.args).toMatchObject({ target: { type: "all", mergeBaseBranch: "main" } });
     expect(view).toMatchObject({ ok: true, scope: { kind: "branch", branch: "feat", base: "main", onBase: false }, stored: false });
     if (!view.ok) return;
     expect(view.files.map((file) => [file.path, file.diff])).toEqual([
@@ -165,7 +175,7 @@ describe("Changes", () => {
     expect(again).toEqual(first);
     expect(first.ok && first.patches.map((patch) => patch.path)).toEqual(["src/a.ts", "src/b.ts"]);
     expect(first.ok && first.livePatches).toBe(false);
-    expect(calls.filter((call) => call.method === "diffFiles")).toHaveLength(1);
+    expect(calls.filter((call) => call.method === "files")).toHaveLength(1);
     const refreshed = await source.changes("thr_mine00", { kind: "uncommitted" }, null, { ...keep, refresh: true });
     expect(refreshed.ok && refreshed.files[0]!.additions).not.toBe(first.ok && first.files[0]!.additions);
     // The refresh replaced what later renders show.
@@ -193,18 +203,18 @@ describe("Changes", () => {
     for (const path of ["/etc/passwd", "src/../../x", ""]) {
       expect(await source.patches("thr_mine00", { kind: "branch" }, [path])).toMatchObject({ ok: false, reason: "invalid" });
     }
-    expect(calls.some((call) => call.method === "diffPatch")).toBe(false);
+    expect(calls.some((call) => call.method === "patches")).toBe(false);
   });
 });
 
 describe("diff queries", () => {
   it("asks only for uncommitted work on the default branch itself and on an unborn branch", () => {
     expect(diffQuery({ kind: "branch" }, { kind: "branch", branchName: "main", headSha: null }, "main", [])).toMatchObject({
-      query: { target: "uncommitted" },
+      query: { type: "uncommitted" },
       scope: { onBase: true },
     });
     expect(diffQuery({ kind: "branch" }, { kind: "unborn", branchName: "main" }, "main", [])).toMatchObject({
-      query: { target: "uncommitted" },
+      query: { type: "uncommitted" },
       scope: { kind: "uncommitted", unborn: true },
     });
     expect(diffQuery({ kind: "branch" }, { kind: "unknown", reason: "rebase in progress" }, "main", [])).toMatchObject({ ok: false });
