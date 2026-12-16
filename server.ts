@@ -16,6 +16,7 @@
 //   Commits first showed per reply block; and its project's environments
 //   (project/environments.ts) for Environments,
 // - declares the `animations` setting, which only the page reads.
+import { readFile } from "node:fs/promises";
 import { cliCommand, defineCli, defineRpcContract, PluginCliError, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import {
@@ -48,7 +49,7 @@ import {
   type EnvironmentsResult,
 } from "./core/project";
 import { examplesReport } from "./examples";
-import { AGENT_INSTRUCTIONS, AGENT_INSTRUCTIONS_WEB_OFF, CODE_WORK_INSTRUCTIONS, UI_REFERENCE, UI_REFERENCE_MORE } from "./instructions";
+import { AGENT_INSTRUCTIONS, AGENT_INSTRUCTIONS_WEB_OFF, CODE_WORK_INSTRUCTIONS } from "./instructions";
 import { foundImageSchema, wikiPhotoSchema } from "./web/commons";
 import { locatedSchema } from "./web/geocode";
 import { createWebLookups, MAX_TILE_ZOOM } from "./web/lookups";
@@ -238,69 +239,28 @@ export default async function plugin(bb: BbPluginApi) {
   const project = createProjectSource(bb);
   const environments = createEnvironmentsSource(bb.sdk);
 
-  bb.agents.registerTool({
-    name: "check_ui",
-    description:
-      "Checks a ```ui block before you put it in your reply: compile errors, files Load or Snippet can't read, inaccessible local images (Image, Gallery, Compare, Hotspots and Entity), wrong line ranges, errors its inputs cause once used (each slider end, toggle, option, emptied list), and the text version of what the user will see. Local images must be in this thread's workspace, $BB_THREAD_STORAGE or /tmp; copy external tool screenshots there first. Optional; use it for blocks with files, images or inputs. With language \"app\" it checks a ```app page instead: script syntax, network use, dialogs, genui calls outside a handler.",
-    instructions: UI_REFERENCE,
-    parameters: z.object({
-      // A ```ui spec has its own, smaller cap, which compile reports.
-      spec: z.string().min(1).max(MAX_APP_CHARS).describe("The block's content, without the ``` fence lines"),
-      language: z.enum(["ui", "app"]).optional().describe('The fence\'s language; default "app" when the content starts with "<", else "ui"'),
-    }),
-    presentation: { label: { pending: "Checking UI", completed: "Checked UI" }, suppress: true },
-    async execute({ spec, language }, ctx) {
-      const { ok, report } =
-        (language ?? (spec.trimStart().startsWith("<") ? "app" : "ui")) === "app"
-          ? checkApp(spec)
-          : await checkSpec(
-              spec,
-              (request) => loadThreadFile(bb, ctx.threadId, request.path, request),
-              findImage,
-              projectReader(project, environments, ctx.threadId),
-              (src) => loadThreadImage(bb, ctx.threadId, src),
-            );
-      return { content: [{ type: "text", text: report }], isError: !ok };
-    },
-  });
-
-  bb.agents.registerTool({
-    name: "ui_examples",
-    description:
-      "Returns working ```ui examples of the components you name (from the plugin's gallery), with each component's signature. Optional; use it for a component you haven't written before.",
-    instructions: UI_REFERENCE_MORE,
-    parameters: z.object({
-      components: z.array(z.string().min(1).max(40)).min(1).max(6).describe('Component names, e.g. ["Map", "Chart"]'),
-    }),
-    presentation: { label: { pending: "Reading UI examples", completed: "Read UI examples" }, suppress: true },
-    async execute({ components }) {
-      const { ok, text } = await examplesReport(components);
-      return { content: [{ type: "text", text }], isError: !ok };
-    },
-  });
-
-  // Threads configure last found to have a person reading their replies. BB
-  // resolves configure before it asks instruction contributors, within the
-  // same session resolution, so the code-work section below reaches exactly
-  // the sessions that get the other three. Bounded; oldest forgotten first.
-  const personThreads = new Set<string>();
+  // Threads opened explicitly via `bb genui ask` (audience === "person") still
+  // receive eager instructions; ordinary user chats and side-chats get only
+  // the bundled `genui` skill (~65 tokens idle) with zero eager tools or
+  // addendum text, so fast/rate-limited providers pay no idle prompt tax.
+  const askThreads = new Set<string>();
   bb.agents.configure((context) => {
-    // Only sessions whose replies a person reads in chat: not threads another
-    // agent spawned (their reply goes back to that agent) and not threads a
-    // plugin runs (workflows, automations), except the user's side chats and
-    // the subthreads `bb genui ask` opens to try a prompt.
+    const isAsk = context.pluginMetadata.audience === "person";
     const forPerson =
-      context.pluginMetadata.audience === "person" ||
+      isAsk ||
       (context.thread.parentThreadId === null &&
         (context.origin.pluginId === null || context.origin.pluginId === "side-chat"));
-    personThreads.delete(context.thread.id);
+    askThreads.delete(context.thread.id);
     if (!forPerson) return { tools: [], skills: [] };
-    personThreads.add(context.thread.id);
-    if (personThreads.size > MAX_PERSON_THREADS) personThreads.delete(personThreads.values().next().value!);
-    const instructions = web.isOn() ? AGENT_INSTRUCTIONS : AGENT_INSTRUCTIONS_WEB_OFF;
-    return { tools: ["check_ui", "ui_examples"], skills: [], instructions };
+    if (isAsk) {
+      askThreads.add(context.thread.id);
+      if (askThreads.size > MAX_PERSON_THREADS) askThreads.delete(askThreads.values().next().value!);
+      const instructions = web.isOn() ? AGENT_INSTRUCTIONS : AGENT_INSTRUCTIONS_WEB_OFF;
+      return { tools: [], skills: ["genui"], instructions };
+    }
+    return { tools: [], skills: ["genui"] };
   });
-  bb.agents.contributeInstructions(({ threadId }) => (personThreads.has(threadId) ? CODE_WORK_INSTRUCTIONS : null));
+  bb.agents.contributeInstructions(({ threadId }) => (askThreads.has(threadId) ? CODE_WORK_INSTRUCTIONS : null));
 
   bb.rpc.register(rpcContract, {
     async get_ui({ id }) {
@@ -392,6 +352,72 @@ export default async function plugin(bb: BbPluginApi) {
               pluginMetadata: { audience: "person" },
             });
             return { exitCode: 0, stdout: `${thread.id}\n` };
+          },
+        }),
+        check: cliCommand({
+          summary: "Validate a ```ui or ```app block before putting it in a reply",
+          description:
+            "Checks compile errors, Load()/Snippet() files, local images, and input edge cases. Pass the spec inline or via --file <path>.",
+          options: {
+            file: { type: "string", description: "Read the spec from a file in the workspace, $BB_THREAD_STORAGE, or /tmp" },
+            language: { type: "string", description: 'Block language: "ui" or "app" (auto-detected if omitted)' },
+          },
+          positionals: [{ name: "spec", description: "Inline spec text (omit when using --file)" }],
+          async run(input, ctx) {
+            let spec = input.positionals.spec;
+            if (input.options.file !== undefined) {
+              if (ctx.threadId !== undefined) {
+                const loaded = await loadThreadFile(bb, ctx.threadId, input.options.file, { raw: true });
+                if (!loaded.ok) {
+                  throw new PluginCliError(loaded.error, { code: "file_read_failed" });
+                }
+                spec = typeof loaded.value === "string" ? loaded.value : JSON.stringify(loaded.value);
+              } else {
+                spec = await readFile(input.options.file, "utf8");
+              }
+            }
+            if (spec === undefined || spec.trim().length === 0) {
+              throw new PluginCliError("provide a spec positional or --file <path>", { code: "missing_spec" });
+            }
+            if (spec.length > MAX_APP_CHARS) {
+              throw new PluginCliError(`spec exceeds ${MAX_APP_CHARS} characters`, { code: "spec_too_large" });
+            }
+            const langOpt = input.options.language;
+            if (langOpt !== undefined && langOpt !== "ui" && langOpt !== "app") {
+              throw new PluginCliError(`language must be "ui" or "app", got ${JSON.stringify(langOpt)}`, { code: "invalid_language" });
+            }
+            const lang = langOpt ?? (spec.trimStart().startsWith("<") ? "app" : "ui");
+            const { ok, report } =
+              lang === "app"
+                ? checkApp(spec)
+                : await checkSpec(
+                    spec,
+                    ctx.threadId !== undefined
+                      ? (request) => loadThreadFile(bb, ctx.threadId!, request.path, request)
+                      : async () => ({ ok: false, error: "no thread context for Load()" }),
+                    findImage,
+                    ctx.threadId !== undefined ? projectReader(project, environments, ctx.threadId) : undefined,
+                    ctx.threadId !== undefined ? (src) => loadThreadImage(bb, ctx.threadId!, src) : undefined,
+                  );
+            return { exitCode: ok ? 0 : 1, stdout: `${report}\n` };
+          },
+        }),
+        examples: cliCommand({
+          summary: "Print working ```ui examples and signatures for named components (or app)",
+          positionals: [
+            { name: "components", description: "Comma-separated component names, e.g. Chart,Map or app", required: true },
+          ],
+          async run(input) {
+            const names = input.positionals.components
+              .split(/[,\s]+/)
+              .map((part) => part.trim())
+              .filter((part) => part.length > 0)
+              .slice(0, 6);
+            if (names.length === 0) {
+              throw new PluginCliError("name at least one component, e.g. bb genui examples Chart,Map", { code: "missing_components" });
+            }
+            const { ok, text } = await examplesReport(names);
+            return { exitCode: ok ? 0 : 1, stdout: `${text}\n` };
           },
         }),
         render: cliCommand({

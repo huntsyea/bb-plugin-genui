@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { ACTIONS, COMPONENTS } from "./core/catalog";
 import { collectLoads, compile, dataKey, evaluate, formatDiagnostics, initialState, type LoadedData } from "./core";
@@ -43,6 +44,24 @@ describe("agent instructions", () => {
       expect(formatDiagnostics(compiled.diagnostics), example).toBe("");
       const program = compiled.program!;
       // Example paths are illustrative: each Load reads as an empty report.
+      const data = new Map<string, LoadedData>(collectLoads(program).map((request) => [dataKey(request), { ok: true, value: [] }]));
+      const { diagnostics } = evaluate(program, initialState(program, data), data);
+      expect(diagnostics, example).toEqual([]);
+    }
+  });
+
+  it("keeps the bundled genui skill reference complete and its examples valid", () => {
+    const skill = readFileSync(new URL("./skills/genui/SKILL.md", import.meta.url), "utf8");
+    const ref = readFileSync(new URL("./skills/genui/references/reference.md", import.meta.url), "utf8");
+    for (const name of [...Object.keys(COMPONENTS), ...Object.keys(ACTIONS)]) {
+      expect(ref, name).toContain(`${name}(`);
+    }
+    const examples = [...skill.matchAll(/```ui\n([\s\S]*?)\n```/g)].map((match) => match[1]);
+    expect(examples.length).toBeGreaterThanOrEqual(3);
+    for (const example of examples) {
+      const compiled = compile(example);
+      expect(formatDiagnostics(compiled.diagnostics), example).toBe("");
+      const program = compiled.program!;
       const data = new Map<string, LoadedData>(collectLoads(program).map((request) => [dataKey(request), { ok: true, value: [] }]));
       const { diagnostics } = evaluate(program, initialState(program, data), data);
       expect(diagnostics, example).toEqual([]);
